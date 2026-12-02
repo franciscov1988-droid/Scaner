@@ -5,7 +5,7 @@
    y la app sigue abriendo sin conexión. (Antes era al revés: el caché
    primero, y una versión vieja podía quedarse pegada en el equipo.) */
 
-const CACHE = 'escaner-libros-v3';
+const CACHE = 'escaner-libros-v4';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js',
   './imaging.js', './pdfwriter.js', './zipwriter.js',

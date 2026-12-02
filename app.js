@@ -7,7 +7,10 @@ import { buildPDF } from './pdfwriter.js';
 import { buildZIP } from './zipwriter.js';
 
 const $ = (s) => document.querySelector(s);
-const MAX_WORK = 3000;   // lado máximo con el que se procesa (equilibra calidad y memoria)
+// Lado máximo con el que se procesa. Conviene que sobre resolución: una página
+// impresa necesita ~1800 px de ancho para llegar a 300 ppp, que es lo que pide el OCR.
+const MAX_WORK = 3600;
+const OUT_MAX = 3000;
 
 /* ===================== estado ===================== */
 const state = {
@@ -97,15 +100,27 @@ async function startCam() {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: 'environment' },
-        width: { ideal: 3840 }, height: { ideal: 2160 },
+        width: { ideal: 4096 }, height: { ideal: 4096 },
       },
       audio: false,
     });
     state.stream = stream;
     state.track = stream.getVideoTracks()[0];
+    // Pedir "ideal" no alcanza: muchos navegadores entregan 1280×720 igual.
+    // Se consultan las capacidades reales y se exige el máximo.
+    try {
+      const caps = state.track.getCapabilities ? state.track.getCapabilities() : {};
+      if (caps.width && caps.width.max) {
+        await state.track.applyConstraints({
+          width: { ideal: caps.width.max },
+          height: { ideal: caps.height ? caps.height.max : undefined },
+        });
+      }
+    } catch { /* se sigue con lo que haya dado */ }
     const v = $('#video');
     v.srcObject = stream;
     await v.play();
+    showCaptureRes();
     $('#camMsg').hidden = true;
     $('#btnShot').disabled = false;
     $('#level').hidden = false;
@@ -174,13 +189,59 @@ function startLevel() {
 }
 
 /* ===================== captura ===================== */
+/* Muestra la resolución con la que se va a capturar, para no descubrir
+   recién al final que las fotos salieron chicas. */
+function showCaptureRes() {
+  const el = $('#capRes');
+  if (!el) return;
+  const v = $('#video');
+  let w = v.videoWidth, h = v.videoHeight, via = 'vista previa';
+  if (state.photoRes) { w = state.photoRes[0]; h = state.photoRes[1]; via = 'foto'; }
+  if (!w) { el.textContent = ''; return; }
+  const mp = (w * h / 1e6).toFixed(1);
+  // La página suele ocupar ~80% del alto del cuadro.
+  const pageW = Math.round(Math.min(w, h) * 0.8);
+  const dpi = Math.round(pageW / (15.5 / 2.54));
+  el.textContent = `${w}×${h} (${mp} MP, ${via}) · ~${dpi} ppp`;
+  el.className = 'capres' + (dpi < 240 ? ' low' : '');
+}
+
+/* Captura a resolución plena. Tomar el cuadro del <video> daba la resolución
+   de la VISTA PREVIA (a veces 720p), no la de la cámara: por eso las páginas
+   salían con pocos píxeles. ImageCapture usa el sensor completo. */
 async function shoot() {
   const v = $('#video');
-  if (!v.videoWidth) return;
-  const c = document.createElement('canvas');
-  c.width = v.videoWidth; c.height = v.videoHeight;
-  c.getContext('2d').drawImage(v, 0, 0);
-  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+  if (!v.videoWidth || !state.track) return;
+  let blob = null;
+
+  if (typeof ImageCapture !== 'undefined') {
+    try {
+      const ic = new ImageCapture(state.track);
+      let photo = {};
+      try {
+        const caps = await ic.getPhotoCapabilities();
+        if (caps && caps.imageWidth && caps.imageWidth.max) {
+          photo = { imageWidth: caps.imageWidth.max, imageHeight: caps.imageHeight.max };
+        }
+      } catch { /* se toma con los valores por defecto */ }
+      blob = await ic.takePhoto(photo);
+    } catch { blob = null; }
+  }
+
+  if (!blob) {   // respaldo: cuadro de la vista previa
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);
+    blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));
+  }
+
+  try {
+    const bm = await createImageBitmap(blob);
+    state.photoRes = [bm.width, bm.height];
+    showCaptureRes();
+    bm.close && bm.close();
+  } catch { /* no es crítico */ }
+
   await openEditor(blob);
 }
 
@@ -393,13 +454,14 @@ async function addPageFromBlob(blob, quad, mode, k, rotation, id) {
     gray = rgbaToGray(idd.data, canvas.width, canvas.height);
   }
 
-  const out = processPage(gray, q, { mode, k });
+  const report = {};
+  const out = processPage(gray, q, { mode, k, maxSide: OUT_MAX, report });
   const procBlob = await renderGray(out);
   const rec = {
     id: id || (Date.now() + '-' + Math.random().toString(36).slice(2, 7)),
     order: id ? (state.pages.find(p => p.id === id)?.order ?? state.pages.length) : state.pages.length,
     origBlob: blob, procBlob, quad, mode, k, rotation,
-    w: out.w, h: out.h, at: Date.now(),
+    w: out.w, h: out.h, at: Date.now(), quality: report,
   };
   await dbPut(rec);
   bitmap.close && bitmap.close();
@@ -411,13 +473,16 @@ async function savePage() {
   busy(true, 'Procesando página…');
   await nextFrame();
   try {
-    await addPageFromBlob(e.blob, e.quad, e.mode, e.k, e.rotation, e.editingId);
+    const rec = await addPageFromBlob(e.blob, e.quad, e.mode, e.k, e.rotation, e.editingId);
     await refreshPages();
     busy(false);
     state.edit = null;
     go('capture');
     startCam();
-    toast('Página guardada');
+    const q = rec.quality || {};
+    if (q.level === 'bad') toast('⚠ ' + q.msg, 7000);
+    else if (q.level === 'warn') toast('⚠ ' + q.msg, 5000);
+    else toast(`Página guardada · ${rec.w}×${rec.h} (~${q.dpi || '?'} ppp)`);
   } catch (err) {
     busy(false);
     toast('No se pudo procesar: ' + (err && err.message ? err.message : err), 4000);
@@ -445,8 +510,11 @@ async function refreshPages() {
     const meta = document.createElement('div');
     meta.className = 'page-meta';
     const modeTxt = { bw: 'Blanco y negro', gray: 'Gris', photo: 'Foto' }[p.mode] || p.mode;
+    const q = p.quality || {};
+    const flag = q.level === 'bad' ? ' · <b style="color:#ff9b9b">revisar</b>'
+               : q.level === 'warn' ? ' · <b style="color:#ffd79a">justa</b>' : '';
     meta.innerHTML = `<div class="nm">Página ${i + 1}</div>
-      <div class="sub">${p.w}×${p.h} · ${modeTxt}</div>`;
+      <div class="sub">${p.w}×${p.h}${q.dpi ? ` · ~${q.dpi} ppp` : ''} · ${modeTxt}${flag}</div>`;
     const acts = document.createElement('div');
     acts.className = 'page-acts';
     acts.append(
@@ -500,8 +568,23 @@ function safeName() {
   const v = ($('#docName').value || 'escaneo').trim().replace(/[^\w\-. áéíóúñÁÉÍÓÚÑ]/g, '');
   return v || 'escaneo';
 }
+/* Avisa antes de exportar si quedaron páginas flojas, para no descubrirlo
+   recién cuando el OCR devuelve texto roto. */
+function badPagesOk() {
+  const bad = state.pages
+    .map((p, i) => ({ n: i + 1, lvl: (p.quality || {}).level }))
+    .filter(p => p.lvl === 'bad');
+  if (!bad.length) return true;
+  const lista = bad.map(b => b.n).join(', ');
+  return confirm(
+    `Hay ${bad.length} página(s) con problemas de nitidez o resolución: ${lista}.\n\n` +
+    `El OCR va a fallar en esas páginas. ¿Exportar igual?`
+  );
+}
+
 async function exportPDF() {
   if (!state.pages.length) return;
+  if (!badPagesOk()) return;
   busy(true, 'Armando el PDF…');
   await nextFrame();
   try {
@@ -520,6 +603,7 @@ async function exportPDF() {
 }
 async function exportZIP() {
   if (!state.pages.length) return;
+  if (!badPagesOk()) return;
   busy(true, 'Armando el .zip…');
   await nextFrame();
   try {
