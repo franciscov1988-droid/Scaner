@@ -1,5 +1,5 @@
 /* sw.js — caché para que la app funcione sin conexión. */
-const CACHE = 'escaner-libros-v1';
+const CACHE = 'escaner-libros-v2';
 const ASSETS = [
   './', './index.html', './styles.css', './app.js',
   './imaging.js', './pdfwriter.js', './zipwriter.js',

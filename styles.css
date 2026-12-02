@@ -4,6 +4,9 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
 }
 *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+/* El atributo hidden tiene que ganarle al display de las clases de abajo
+   (.busy, .empty, .export, .level, .cam-msg, .nav), si no quedan siempre visibles. */
+[hidden]{display:none !important}
 html,body{height:100%}
 body{
   margin:0; background:var(--bg); color:var(--txt); overflow:hidden;
