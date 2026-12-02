@@ -4,6 +4,9 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
 }
 *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+/* El atributo hidden tiene que ganarle al display de las clases de abajo
+   (.busy, .empty, .export, .level, .cam-msg, .nav), si no quedan siempre visibles. */
+[hidden]{display:none !important}
 html,body{height:100%}
 body{
   margin:0; background:var(--bg); color:var(--txt); overflow:hidden;
@@ -62,6 +65,37 @@ body.editing .view{inset:0}
 }
 .level-dot{width:9px; height:9px; border-radius:50%; background:var(--warn)}
 .level-dot.ok{background:var(--ok)}
+
+.capres{
+  position:absolute; top:10px; right:10px; padding:5px 10px;
+  background:#000a; border-radius:999px; font-size:11.5px; color:#cfd6e2;
+  font-variant-numeric:tabular-nums; pointer-events:none;
+}
+.capres:empty{display:none}
+.capres.low{color:#ffd79a; background:#4a2f00cc}
+
+.status{
+  position:absolute; left:50%; bottom:52px; transform:translateX(-50%);
+  padding:7px 15px; border-radius:999px; background:#000b; font-size:13px;
+  white-space:nowrap; border:1px solid var(--line);
+}
+.status.ready{background:#14512fdd; border-color:#2f8f5b; color:#d7ffe9}
+.status.hold{background:#4a3a0fdd; border-color:#8a6d1f; color:#ffe9b8}
+
+.flash{
+  position:absolute; right:12px; bottom:92px; width:62px; height:82px;
+  object-fit:cover; border-radius:8px; border:2px solid #fff;
+  box-shadow:0 6px 20px #000a; animation:pop .45s ease-out;
+}
+@keyframes pop{from{transform:scale(1.5); opacity:0} to{transform:scale(1); opacity:1}}
+
+.capbar{background:var(--panel); border-top:1px solid var(--line); padding:9px 12px 0}
+.chip.auto{flex:0 0 auto; padding:8px 12px}
+
+.quality{border-radius:11px; padding:9px 12px; font-size:13px; line-height:1.4}
+.quality.ok{background:#17311f; color:#b9e8cc}
+.quality.warn{background:#3a2e12; color:#ffdfa8}
+.quality.bad{background:#3d1b1b; color:#ffc0c0}
 
 .bar{
   display:flex; align-items:center; justify-content:space-between; gap:12px;

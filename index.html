@@ -32,10 +32,23 @@
       <span class="level-txt" id="levelTxt">—</span>
     </div>
 
+    <div id="capRes" class="capres"></div>
+
     <div class="tips" id="tips">
       <b>Para que el OCR salga limpio:</b>
-      una página por foto · aplaná la hoja · celular paralelo a la página · luz pareja, sin sombra de tu mano
+      aplaná la hoja · celular paralelo a la página · luz pareja, sin sombra de tu mano
       <button class="tips-x" id="tipsX" aria-label="Ocultar consejos">×</button>
+    </div>
+
+    <div class="status" id="status" hidden><span id="statusTxt">Buscando la página…</span></div>
+    <img id="flash" class="flash" alt="" hidden>
+  </div>
+
+  <div class="capbar">
+    <div class="row modes" role="group" aria-label="Qué estás fotografiando">
+      <button class="chip active" data-shot="single">1 página</button>
+      <button class="chip" data-shot="spread">Libro abierto</button>
+      <button class="chip auto active" id="btnAuto2">Disparo auto</button>
     </div>
   </div>
 

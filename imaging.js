@@ -346,6 +346,125 @@ export function rotate(g, deg) {
   return { d: out, w, h };
 }
 
+/* ---------- modo libro: separar la doble página ----------
+   El lomo se busca por FALTA DE TINTA, no por sombra: entre los dos
+   bloques de texto hay una franja vertical sin letras. Esa señal
+   aguanta cualquier iluminación; la sombra del lomo, en cambio,
+   desaparece si la luz es pareja. */
+
+export function detectGutter(g) {
+  const { g: s, scale } = downscale(g, 900);
+  const t = otsuThreshold(s);
+  const { d, w, h } = s;
+  const ink = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    let n = 0;
+    for (let y = 0; y < h; y++) if (d[y * w + x] < t) n++;
+    ink[x] = n / h;
+  }
+  const sm = new Float32Array(w);
+  const r = Math.max(2, Math.round(w * 0.004));
+  for (let x = 0; x < w; x++) {
+    let acc = 0, c = 0;
+    for (let k = -r; k <= r; k++) {
+      const i = x + k;
+      if (i >= 0 && i < w) { acc += ink[i]; c++; }
+    }
+    sm[x] = acc / c;
+  }
+  let maxInk = 0;
+  for (let x = 0; x < w; x++) if (sm[x] > maxInk) maxInk = sm[x];
+  if (maxInk <= 0) return null;
+  const thr = maxInk * 0.10;
+
+  // la franja sin tinta más ancha dentro del tercio central
+  const xa = Math.round(w * 0.30), xb = Math.round(w * 0.70);
+  let best = null, runStart = -1;
+  for (let x = xa; x <= xb; x++) {
+    const empty = sm[x] < thr;
+    if (empty && runStart < 0) runStart = x;
+    if ((!empty || x === xb) && runStart >= 0) {
+      const end = empty ? x : x - 1;
+      const width = end - runStart + 1;
+      if (!best || width > best.width) best = { start: runStart, end, width };
+      runStart = -1;
+    }
+  }
+  if (!best) return null;
+  // Una doble página deja una franja ancha; un simple margen interior no.
+  const conf = best.width / w;
+  if (conf < 0.035) return null;
+  return { x: Math.round(((best.start + best.end) / 2) / scale), confidence: conf };
+}
+
+/* Parte la imagen en dos páginas. Devuelve [izquierda, derecha]. */
+export function splitSpread(g, gutterX) {
+  const cut = Math.max(1, Math.min(g.w - 1, Math.round(gutterX)));
+  const mk = (x0, x1) => {
+    const w = x1 - x0, d = new Uint8ClampedArray(w * g.h);
+    for (let y = 0; y < g.h; y++) d.set(g.d.subarray(y * g.w + x0, y * g.w + x1), y * w);
+    return { d, w, h: g.h };
+  };
+  return [mk(0, cut), mk(cut, g.w)];
+}
+
+/* ---------- control de calidad ----------
+   Dos fallas distintas, dos medidas distintas:
+   - resolución: se mide con el ancho en píxeles de la página ya enderezada.
+   - desenfoque: varianza del laplaciano, SIEMPRE medida a un ancho de
+     referencia fijo. Sin ese paso la medida sube al bajar la resolución
+     y una foto chica parecería más nítida que una grande. */
+
+const REF_W = 1000;
+
+export function sharpness(g) {
+  const { g: r } = downscale(g, Math.max(REF_W, Math.round(REF_W * g.h / g.w)));
+  const scale = REF_W / r.w;
+  const s = scale < 0.98 || scale > 1.02 ? resampleWidth(r, REF_W) : r;
+  const { d, w, h } = s;
+  let mean = 0;
+  for (let i = 0; i < d.length; i++) mean += d[i];
+  mean /= d.length;
+  let varSum = 0;
+  for (let i = 0; i < d.length; i++) { const t = d[i] - mean; varSum += t * t; }
+  const contrast = varSum / d.length;
+  let lapMean = 0, lapSq = 0, n = 0;
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      const v = -4 * d[y * w + x] + d[(y - 1) * w + x] + d[(y + 1) * w + x]
+                + d[y * w + x - 1] + d[y * w + x + 1];
+      lapMean += v; lapSq += v * v; n++;
+    }
+  }
+  if (!n || contrast < 1e-6) return 0;
+  const m = lapMean / n;
+  return (lapSq / n - m * m) / contrast;
+}
+
+function resampleWidth(g, targetW) {
+  const w = targetW, h = Math.max(1, Math.round(g.h * targetW / g.w));
+  const d = new Uint8ClampedArray(w * h);
+  const sx = g.w / w, sy = g.h / h;
+  for (let y = 0; y < h; y++) {
+    const gy = Math.min(g.h - 1, y * sy);
+    for (let x = 0; x < w; x++) d[y * w + x] = bilinear(g, Math.min(g.w - 1, x * sx), gy);
+  }
+  return { d, w, h };
+}
+
+/* Diagnóstico listo para mostrar: ppp estimados suponiendo una página
+   impresa de unos 15.5 cm de ancho, más el nivel de nitidez. */
+export function pageQuality(gray) {
+  const dpi = Math.round(gray.w / (15.5 / 2.54));
+  const sh = sharpness(gray);
+  let level = 'ok', msg = '';
+  if (gray.w < 1200) { level = 'bad'; msg = `Poca resolución (~${dpi} ppp): el OCR va a fallar. Acercate más a la página.`; }
+  else if (gray.w < 1600) { level = 'warn'; msg = `Resolución justa (~${dpi} ppp). Acercate un poco más si podés.`; }
+  if (sh < 0.25) { level = 'bad'; msg = 'La foto salió borrosa. Repetila: tocá la pantalla para enfocar y no te movás.'; }
+  else if (sh < 0.45 && level !== 'bad') { level = 'warn'; msg = 'Se ve algo movida. Si podés, repetila enfocando antes.'; }
+  return { dpi, width: gray.w, sharpness: sh, level, msg };
+}
+
 /* ---------- recorte de márgenes en blanco ---------- */
 
 export function trimMargins(g, pad) {
@@ -392,6 +511,9 @@ export function processPage(gray, quad, opts) {
     const a = estimateSkew(img);
     if (Math.abs(a) > 0.05) img = rotate(img, a);
   }
+  // La calidad se mide sobre el gris ya enderezado, ANTES de binarizar:
+  // sobre una imagen en blanco y negro la medida de nitidez no sirve.
+  if (o.report) Object.assign(o.report, pageQuality(img));
   if (o.mode === 'photo') return img;
   if (o.illum) img = normalizeIllumination(img);
   if (o.mode === 'bw') img = sauvola(img, undefined, o.k);

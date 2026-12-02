@@ -1,21 +1,28 @@
 /* app.js — Escáner de Libros (PWA)
-   Captura guiada → ajuste de esquinas → perspectiva, enderezado,
+   Captura continua con detección en vivo → perspectiva, enderezado,
    normalización de luz y binarización → PDF/PNG listos para OCR. */
 
-import { rgbaToGray, grayToRGBA, detectQuad, processPage } from './imaging.js';
+import {
+  rgbaToGray, grayToRGBA, detectQuad, processPage,
+  detectGutter, splitSpread, pageQuality,
+} from './imaging.js';
 import { buildPDF } from './pdfwriter.js';
 import { buildZIP } from './zipwriter.js';
 
 const $ = (s) => document.querySelector(s);
-const MAX_WORK = 3000;   // lado máximo con el que se procesa (equilibra calidad y memoria)
+// Conviene que sobre resolución: una página impresa necesita ~1800 px de
+// ancho para llegar a los 300 ppp que pide el OCR.
+const MAX_WORK = 3600;
+const OUT_MAX = 3000;
+const LIVE_W = 320;          // ancho del análisis en vivo
+const LIVE_MS = 170;         // cada cuánto se analiza un cuadro
+const STEADY_HITS = 4;       // cuadros seguidos quieto antes de disparar
 
-/* ===================== estado ===================== */
 const state = {
-  stream: null, track: null, torchOn: false,
-  edit: null,              // { bitmap, w, h, quad, mode, k, rotation, editingId }
-  pages: [],               // { id, quad, mode, k, rotation, origBlob, procBlob, w, h }
-  drag: null,
-  view: 'capture',
+  stream: null, track: null, torchOn: false, photoRes: null,
+  shotMode: 'single', auto: true,
+  live: { timer: null, quad: null, prev: null, hits: 0, busy: false, cooldown: 0 },
+  edit: null, pages: [], drag: null, view: 'capture',
 };
 
 /* ===================== IndexedDB ===================== */
@@ -34,40 +41,18 @@ function db() {
   });
   return dbp;
 }
-async function dbAll() {
-  const d = await db();
-  return new Promise((res, rej) => {
-    const rq = d.transaction(STORE).objectStore(STORE).getAll();
-    rq.onsuccess = () => res(rq.result.sort((a, b) => a.order - b.order));
-    rq.onerror = () => rej(rq.error);
-  });
-}
-async function dbPut(rec) {
-  const d = await db();
-  return new Promise((res, rej) => {
-    const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(rec);
-    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
-  });
-}
-async function dbDel(id) {
-  const d = await db();
-  return new Promise((res, rej) => {
-    const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).delete(id);
-    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
-  });
-}
-async function dbClear() {
-  const d = await db();
-  return new Promise((res, rej) => {
-    const tx = d.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).clear();
-    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
-  });
-}
+const tx = (mode, fn) => db().then(d => new Promise((res, rej) => {
+  const t = d.transaction(STORE, mode);
+  const out = fn(t.objectStore(STORE));
+  t.oncomplete = () => res(out && out.result !== undefined ? out.result : out);
+  t.onerror = () => rej(t.error);
+}));
+const dbAll = () => tx('readonly', s => s.getAll()).then(r => (r || []).sort((a, b) => a.order - b.order));
+const dbPut = (rec) => tx('readwrite', s => s.put(rec));
+const dbDel = (id) => tx('readwrite', s => s.delete(id));
+const dbClear = () => tx('readwrite', s => s.clear());
 
-/* ===================== utilidades de interfaz ===================== */
+/* ===================== interfaz ===================== */
 function go(view) {
   state.view = view;
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
@@ -76,7 +61,7 @@ function go(view) {
     b.classList.toggle('active', b.dataset.go === view));
   document.querySelector('.nav').hidden = (view === 'edit');
   document.body.classList.toggle('editing', view === 'edit');
-  if (view !== 'capture') stopCam();
+  if (view !== 'capture') { stopLive(); stopCam(); }
 }
 let toastT = null;
 function toast(msg, ms = 2400) {
@@ -91,28 +76,44 @@ function busy(on, txt) {
 }
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 
+function setStatus(txt, cls) {
+  const el = $('#status');
+  if (!el) return;
+  el.hidden = !txt;
+  if (txt) { $('#statusTxt').textContent = txt; el.className = 'status' + (cls ? ' ' + cls : ''); }
+}
+
 /* ===================== cámara ===================== */
 async function startCam() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 3840 }, height: { ideal: 2160 },
-      },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 4096 } },
       audio: false,
     });
     state.stream = stream;
     state.track = stream.getVideoTracks()[0];
+    // Pedir "ideal" no alcanza: hay que leer las capacidades y exigir el máximo.
+    try {
+      const caps = state.track.getCapabilities ? state.track.getCapabilities() : {};
+      if (caps.width && caps.width.max) {
+        await state.track.applyConstraints({
+          width: { ideal: caps.width.max },
+          height: { ideal: caps.height ? caps.height.max : undefined },
+        });
+      }
+    } catch { /* se sigue con lo que haya */ }
     const v = $('#video');
     v.srcObject = stream;
     await v.play();
     $('#camMsg').hidden = true;
     $('#btnShot').disabled = false;
     $('#level').hidden = false;
+    showCaptureRes();
     drawGuide();
     const caps = state.track.getCapabilities ? state.track.getCapabilities() : {};
     $('#btnTorch').hidden = !('torch' in caps);
     startLevel();
+    startLive();
   } catch (e) {
     $('#camMsg').hidden = false;
     $('#camErr').hidden = false;
@@ -124,6 +125,7 @@ async function startCam() {
 function stopCam() {
   if (state.stream) { state.stream.getTracks().forEach(t => t.stop()); state.stream = null; state.track = null; }
   $('#btnShot').disabled = true;
+  setStatus('');
 }
 async function toggleTorch() {
   if (!state.track) return;
@@ -134,35 +136,110 @@ async function toggleTorch() {
   } catch { toast('Este equipo no deja controlar la luz'); }
 }
 
-/* guía visual: marco con margen para que la página no quede al ras */
-function drawGuide() {
+function showCaptureRes() {
+  const el = $('#capRes');
+  if (!el) return;
+  const v = $('#video');
+  let w = v.videoWidth, h = v.videoHeight, via = 'vista previa';
+  if (state.photoRes) { w = state.photoRes[0]; h = state.photoRes[1]; via = 'foto'; }
+  if (!w) { el.textContent = ''; return; }
+  const mp = (w * h / 1e6).toFixed(1);
+  let pageW = Math.round(Math.min(w, h) * 0.8);
+  if (state.shotMode === 'spread') pageW = Math.round(Math.max(w, h) * 0.45);
+  const dpi = Math.round(pageW / (15.5 / 2.54));
+  el.textContent = `${w}×${h} (${mp} MP, ${via}) · ~${dpi} ppp`;
+  el.className = 'capres' + (dpi < 240 ? ' low' : '');
+}
+
+/* ===================== detección en vivo ===================== */
+let liveCanvas = null;
+function liveGray() {
+  const v = $('#video');
+  if (!v.videoWidth) return null;
+  if (!liveCanvas) liveCanvas = document.createElement('canvas');
+  const w = LIVE_W, h = Math.max(1, Math.round(v.videoHeight * LIVE_W / v.videoWidth));
+  liveCanvas.width = w; liveCanvas.height = h;
+  const g = liveCanvas.getContext('2d', { willReadFrequently: true });
+  g.drawImage(v, 0, 0, w, h);
+  const id = g.getImageData(0, 0, w, h);
+  return rgbaToGray(id.data, w, h);
+}
+
+function quadMoved(a, b) {
+  if (!a || !b) return Infinity;
+  let m = 0;
+  for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i][0] - b[i][0], a[i][1] - b[i][1]));
+  return m;
+}
+
+function startLive() {
+  stopLive();
+  state.live.timer = setInterval(liveTick, LIVE_MS);
+}
+function stopLive() {
+  if (state.live.timer) clearInterval(state.live.timer);
+  state.live.timer = null;
+  state.live.quad = null; state.live.prev = null; state.live.hits = 0;
+}
+
+function liveTick() {
+  const L = state.live;
+  if (L.busy || state.view !== 'capture' || !state.stream) return;
+  if (L.cooldown > Date.now()) { setStatus('Guardando…'); return; }
+  const g = liveGray();
+  if (!g) return;
+  const q = detectQuad(g);
+  L.quad = q;
+  drawGuide(q, g.w, g.h);
+
+  if (!q) { L.hits = 0; L.prev = null; setStatus('Buscando la página…'); return; }
+  const moved = quadMoved(q, L.prev);
+  L.prev = q;
+  // tolerancia proporcional al tamaño del análisis
+  if (moved < g.w * 0.012) L.hits++; else L.hits = 0;
+
+  if (!state.auto) { setStatus('Página detectada', 'ready'); return; }
+  if (L.hits < STEADY_HITS) { setStatus('Sostené quieto…', 'hold'); return; }
+  setStatus('Capturando', 'ready');
+  L.hits = 0;
+  captureNow();
+}
+
+/* guía: marco + contorno detectado */
+function drawGuide(quad, aw, ah) {
   const c = $('#guide'), v = $('#video');
   if (!v.videoWidth) return;
   const r = v.getBoundingClientRect();
+  if (!r.width) return;
   c.width = r.width; c.height = r.height;
   const g = c.getContext('2d');
   g.clearRect(0, 0, c.width, c.height);
-  const m = Math.min(c.width, c.height) * 0.055;
-  g.strokeStyle = '#ffffff66'; g.lineWidth = 2; g.setLineDash([10, 8]);
+
+  const m = Math.min(c.width, c.height) * 0.04;
+  g.strokeStyle = '#ffffff40'; g.lineWidth = 1.5; g.setLineDash([9, 7]);
   g.strokeRect(m, m, c.width - 2 * m, c.height - 2 * m);
   g.setLineDash([]);
-  g.strokeStyle = '#ffffff2e'; g.lineWidth = 1;
-  for (let i = 1; i < 3; i++) {
-    g.beginPath(); g.moveTo(c.width * i / 3, m); g.lineTo(c.width * i / 3, c.height - m); g.stroke();
-    g.beginPath(); g.moveTo(m, c.height * i / 3); g.lineTo(c.width - m, c.height * i / 3); g.stroke();
-  }
-}
-addEventListener('resize', drawGuide);
 
-/* nivel: avisa si el celular no está paralelo a la página */
+  if (!quad || !aw) return;
+  // El vídeo se muestra con object-fit:cover: hay que replicar ese recorte.
+  const sc = Math.max(c.width / aw, c.height / ah);
+  const ox = (c.width - aw * sc) / 2, oy = (c.height - ah * sc) / 2;
+  const pts = quad.map(p => [p[0] * sc + ox, p[1] * sc + oy]);
+  g.beginPath();
+  g.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < 4; i++) g.lineTo(pts[i][0], pts[i][1]);
+  g.closePath();
+  g.fillStyle = '#4c8dff26'; g.fill();
+  g.strokeStyle = '#6fe3a0'; g.lineWidth = 3; g.stroke();
+}
+addEventListener('resize', () => drawGuide(state.live.quad));
+
+/* nivel */
 function startLevel() {
   if (!window.DeviceOrientationEvent) { $('#levelTxt').textContent = 'sin sensor'; return; }
   const handler = (e) => {
-    const beta = e.beta == null ? 0 : e.beta;    // inclinación adelante/atrás
-    const gamma = e.gamma == null ? 0 : e.gamma; // inclinación izquierda/derecha
-    // Al apuntar hacia abajo, beta ronda 0 si el celular está horizontal.
-    const tilt = Math.max(Math.abs(beta), Math.abs(gamma));
-    const ok = tilt < 4;
+    const tilt = Math.max(Math.abs(e.beta || 0), Math.abs(e.gamma || 0));
+    const ok = tilt < 6;
     $('#levelDot').classList.toggle('ok', ok);
     $('#levelTxt').textContent = ok ? 'nivelado' : `inclinado ${tilt.toFixed(0)}°`;
   };
@@ -174,71 +251,85 @@ function startLevel() {
 }
 
 /* ===================== captura ===================== */
-async function shoot() {
+async function grabBlob() {
   const v = $('#video');
-  if (!v.videoWidth) return;
+  if (!v.videoWidth || !state.track) return null;
+  if (typeof ImageCapture !== 'undefined') {
+    try {
+      const ic = new ImageCapture(state.track);
+      let photo = {};
+      try {
+        const caps = await ic.getPhotoCapabilities();
+        if (caps && caps.imageWidth && caps.imageWidth.max)
+          photo = { imageWidth: caps.imageWidth.max, imageHeight: caps.imageHeight.max };
+      } catch { /* valores por defecto */ }
+      const b = await ic.takePhoto(photo);
+      if (b) return b;
+    } catch { /* se usa el respaldo */ }
+  }
   const c = document.createElement('canvas');
   c.width = v.videoWidth; c.height = v.videoHeight;
   c.getContext('2d').drawImage(v, 0, 0);
-  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
-  await openEditor(blob);
+  return await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));
 }
 
-async function importFiles(files) {
-  const list = [...files];
-  if (!list.length) return;
-  if (list.length === 1) { await openEditor(list[0]); return; }
-  // Varias fotos: se procesan en lote con detección automática.
-  busy(true, `Procesando 1 de ${list.length}…`);
-  let okCount = 0;
-  for (let i = 0; i < list.length; i++) {
-    $('#busyTxt').textContent = `Procesando ${i + 1} de ${list.length}…`;
-    await nextFrame();
-    try { await addPageFromBlob(list[i], null, 'bw', 0.25, 0); okCount++; }
-    catch { /* seguimos con las demás */ }
+async function captureNow() {
+  const L = state.live;
+  if (L.busy) return;
+  L.busy = true;
+  setStatus('Capturando', 'ready');
+  try {
+    const blob = await grabBlob();
+    if (!blob) return;
+    const bm = await createImageBitmap(blob);
+    state.photoRes = [bm.width, bm.height];
+    showCaptureRes();
+    const added = await intake(bm, blob);
+    bm.close && bm.close();
+    await refreshPages();
+    if (added.length) {
+      showFlash(added[added.length - 1].procBlob);
+      const bad = added.filter(a => (a.quality || {}).level === 'bad');
+      if (bad.length) toast('⚠ ' + (bad[0].quality.msg || 'Página floja'), 5000);
+      else toast(`${added.length === 2 ? '2 páginas' : 'Página'} · ~${added[0].quality.dpi} ppp`, 1600);
+    }
+  } catch (e) {
+    toast('No se pudo capturar: ' + (e && e.message ? e.message : e), 4000);
+  } finally {
+    L.busy = false;
+    L.cooldown = Date.now() + 1200;   // evita disparar dos veces la misma página
+    L.prev = null; L.hits = 0;
   }
-  busy(false);
-  await refreshPages();
-  go('pages');
-  toast(`${okCount} de ${list.length} páginas agregadas`);
 }
 
-/* ===================== editor de esquinas ===================== */
-async function openEditor(blob, existing) {
-  busy(true, 'Abriendo…');
-  await nextFrame();
-  const bitmap = await createImageBitmap(blob);
-  let quad = existing ? existing.quad : autoQuad(bitmap);
-  if (!quad) quad = fullQuad(bitmap.width, bitmap.height);
-  state.edit = {
-    blob, bitmap, w: bitmap.width, h: bitmap.height, quad,
-    mode: existing ? existing.mode : 'bw',
-    k: existing ? existing.k : 0.25,
-    rotation: existing ? existing.rotation : 0,
-    editingId: existing ? existing.id : null,
-  };
-  $('#kSlider').value = Math.round(state.edit.k * 100);
-  $('#kOut').textContent = state.edit.k.toFixed(2);
-  document.querySelectorAll('.chip').forEach(ch =>
-    ch.classList.toggle('active', ch.dataset.mode === state.edit.mode));
-  busy(false);
-  go('edit');
-  requestAnimationFrame(drawEditor);
+function showFlash(blob) {
+  const img = $('#flash');
+  if (!img) return;
+  if (img.src) URL.revokeObjectURL(img.src);
+  img.src = URL.createObjectURL(blob);
+  img.hidden = false;
 }
 
-/* Detecta las esquinas y devuelve el resultado en coordenadas de la
-   imagen original (detectQuad trabaja sobre una copia reducida). */
-function autoQuad(bitmap) {
-  const { full, scale } = bitmapToGray(bitmap, 900);
-  const q = detectQuad(full);
-  return q ? q.map(([x, y]) => [x / scale, y / scale]) : null;
+/* De una foto a una o dos páginas guardadas. */
+async function intake(bitmap, origBlob) {
+  const { full: gray, scale } = bitmapToGray(bitmap, MAX_WORK);
+  const out = [];
+  if (state.shotMode === 'spread') {
+    const gut = detectGutter(gray);
+    if (gut) {
+      const [L, R] = splitSpread(gray, gut.x);
+      out.push(await storeFromGray(L, 'izquierda'));
+      out.push(await storeFromGray(R, 'derecha'));
+      return out;
+    }
+    toast('No encontré el lomo: se guarda como una sola página', 3500);
+  }
+  const quad = detectQuad(gray);
+  out.push(await storeFromGray(gray, null, quad, origBlob));
+  return out;
 }
 
-function fullQuad(w, h) {
-  const m = 0.02;
-  return [[w * m, h * m], [w * (1 - m), h * m], [w * (1 - m), h * (1 - m)], [w * m, h * (1 - m)]];
-}
-
+/* ===================== procesar y guardar ===================== */
 function bitmapToGray(bitmap, maxSide) {
   const s = Math.min(1, (maxSide || MAX_WORK) / Math.max(bitmap.width, bitmap.height));
   const w = Math.max(1, Math.round(bitmap.width * s));
@@ -247,19 +338,121 @@ function bitmapToGray(bitmap, maxSide) {
   c.width = w; c.height = h;
   const g = c.getContext('2d', { willReadFrequently: true });
   g.drawImage(bitmap, 0, 0, w, h);
-  const id = g.getImageData(0, 0, w, h);
-  const gray = rgbaToGray(id.data, w, h);
-  // `full` queda en coordenadas de la imagen original gracias a la escala.
-  return { full: { d: gray.d, w, h }, scale: s };
+  return { full: rgbaToGray(g.getImageData(0, 0, w, h).data, w, h), scale: s };
 }
 
+async function renderGray(gray) {
+  const c = document.createElement('canvas');
+  c.width = gray.w; c.height = gray.h;
+  c.getContext('2d').putImageData(new ImageData(grayToRGBA(gray), gray.w, gray.h), 0, 0);
+  return await new Promise(r => c.toBlob(r, 'image/png'));
+}
+
+async function storeFromGray(gray, side, quad, origBlob) {
+  const q = quad !== undefined ? quad : detectQuad(gray);
+  const report = {};
+  const outImg = processPage(gray, q, { mode: 'bw', k: 0.25, maxSide: OUT_MAX, report });
+  const procBlob = await renderGray(outImg);
+  const keep = origBlob || await renderGray(gray);
+  const rec = {
+    id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+    order: state.pages.length + (side === 'derecha' ? 0.5 : 0),
+    origBlob: keep, procBlob, quad: q, mode: 'bw', k: 0.25, rotation: 0,
+    w: outImg.w, h: outImg.h, at: Date.now(), quality: report, side: side || null,
+  };
+  await dbPut(rec);
+  state.pages.push(rec);
+  return rec;
+}
+
+/* reprocesa una página existente con los ajustes del editor */
+async function reprocess(e) {
+  const bitmap = await createImageBitmap(e.blob);
+  let { full: gray } = bitmapToGray(bitmap, MAX_WORK);
+  const sx = gray.w / bitmap.width;
+  let q = e.quad ? e.quad.map(([x, y]) => [x * sx, y * sx]) : null;
+  if (e.rotation) {
+    const swap = e.rotation % 180 !== 0;
+    const c = document.createElement('canvas');
+    c.width = swap ? gray.h : gray.w; c.height = swap ? gray.w : gray.h;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const tmp = document.createElement('canvas');
+    tmp.width = gray.w; tmp.height = gray.h;
+    tmp.getContext('2d').putImageData(new ImageData(grayToRGBA(gray), gray.w, gray.h), 0, 0);
+    g.translate(c.width / 2, c.height / 2);
+    g.rotate(e.rotation * Math.PI / 180);
+    g.drawImage(tmp, -gray.w / 2, -gray.h / 2);
+    gray = rgbaToGray(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height);
+    q = null;
+  }
+  const report = {};
+  const outImg = processPage(gray, q, { mode: e.mode, k: e.k, maxSide: OUT_MAX, report });
+  const procBlob = await renderGray(outImg);
+  const old = state.pages.find(p => p.id === e.editingId);
+  const rec = Object.assign({}, old, {
+    procBlob, quad: e.quad, mode: e.mode, k: e.k, rotation: e.rotation,
+    w: outImg.w, h: outImg.h, quality: report,
+  });
+  bitmap.close && bitmap.close();
+  await dbPut(rec);
+  return rec;
+}
+
+/* ===================== importar ===================== */
+async function importFiles(files) {
+  const list = [...files];
+  if (!list.length) return;
+  busy(true, `Procesando 1 de ${list.length}…`);
+  let ok = 0;
+  for (let i = 0; i < list.length; i++) {
+    $('#busyTxt').textContent = `Procesando ${i + 1} de ${list.length}…`;
+    await nextFrame();
+    try {
+      const bm = await createImageBitmap(list[i]);
+      await intake(bm, list[i]);
+      bm.close && bm.close();
+      ok++;
+    } catch { /* se sigue con las demás */ }
+  }
+  busy(false);
+  await refreshPages();
+  go('pages');
+  toast(`${ok} de ${list.length} fotos procesadas`);
+}
+
+/* ===================== editor de esquinas ===================== */
+function autoQuad(bitmap) {
+  const { full, scale } = bitmapToGray(bitmap, 900);
+  const q = detectQuad(full);
+  return q ? q.map(([x, y]) => [x / scale, y / scale]) : null;
+}
+function fullQuad(w, h) {
+  const m = 0.02;
+  return [[w * m, h * m], [w * (1 - m), h * m], [w * (1 - m), h * (1 - m)], [w * m, h * (1 - m)]];
+}
+async function openEditor(rec) {
+  busy(true, 'Abriendo…');
+  await nextFrame();
+  const bitmap = await createImageBitmap(rec.origBlob);
+  let quad = rec.quad || autoQuad(bitmap) || fullQuad(bitmap.width, bitmap.height);
+  state.edit = {
+    blob: rec.origBlob, bitmap, w: bitmap.width, h: bitmap.height, quad,
+    mode: rec.mode || 'bw', k: rec.k == null ? 0.25 : rec.k,
+    rotation: rec.rotation || 0, editingId: rec.id,
+  };
+  $('#kSlider').value = Math.round(state.edit.k * 100);
+  $('#kOut').textContent = state.edit.k.toFixed(2);
+  document.querySelectorAll('.modes .chip[data-mode]').forEach(ch =>
+    ch.classList.toggle('active', ch.dataset.mode === state.edit.mode));
+  busy(false);
+  go('edit');
+  requestAnimationFrame(drawEditor);
+}
 function editLayout() {
-  const e = state.edit, wrap = $('.edit-wrap');
-  const r = wrap.getBoundingClientRect();
+  const e = state.edit, r = $('.edit-wrap').getBoundingClientRect();
   const s = Math.min(r.width / e.w, r.height / e.h) * 0.94;
   return { s, dispW: Math.round(e.w * s), dispH: Math.round(e.h * s) };
 }
-
 function drawEditor() {
   const e = state.edit;
   if (!e) return;
@@ -272,9 +465,7 @@ function drawEditor() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, dispW, dispH);
   g.drawImage(e.bitmap, 0, 0, dispW, dispH);
-
   const pts = e.quad.map(p => [p[0] * s, p[1] * s]);
-  g.save();
   g.beginPath();
   g.moveTo(pts[0][0], pts[0][1]);
   for (let i = 1; i < 4; i++) g.lineTo(pts[i][0], pts[i][1]);
@@ -286,34 +477,26 @@ function drawEditor() {
     g.fillStyle = '#4c8dff'; g.fill();
     g.strokeStyle = '#fff'; g.lineWidth = 2.5; g.stroke();
   }
-  g.restore();
 }
-
 function canvasPoint(ev) {
-  const c = $('#editCanvas'), r = c.getBoundingClientRect();
+  const r = $('#editCanvas').getBoundingClientRect();
   const { s } = editLayout();
   return [(ev.clientX - r.left) / s, (ev.clientY - r.top) / s];
 }
-
 function onDown(ev) {
   if (!state.edit) return;
-  const p = canvasPoint(ev);
-  const { s } = editLayout();
+  const p = canvasPoint(ev), { s } = editLayout();
   let best = -1, bestD = Infinity;
   state.edit.quad.forEach((q, i) => {
     const d = Math.hypot(q[0] - p[0], q[1] - p[1]);
     if (d < bestD) { bestD = d; best = i; }
   });
-  if (bestD * s > 44) return;           // tocó lejos de toda esquina
+  if (bestD * s > 44) return;
   state.drag = best;
   $('#editCanvas').setPointerCapture(ev.pointerId);
   moveTo(p);
 }
-function onMove(ev) {
-  if (state.drag == null) return;
-  ev.preventDefault();
-  moveTo(canvasPoint(ev));
-}
+function onMove(ev) { if (state.drag != null) { ev.preventDefault(); moveTo(canvasPoint(ev)); } }
 function onUp(ev) {
   if (state.drag == null) return;
   state.drag = null;
@@ -322,10 +505,7 @@ function onUp(ev) {
 }
 function moveTo(p) {
   const e = state.edit;
-  e.quad[state.drag] = [
-    Math.max(0, Math.min(e.w, p[0])),
-    Math.max(0, Math.min(e.h, p[1])),
-  ];
+  e.quad[state.drag] = [Math.max(0, Math.min(e.w, p[0])), Math.max(0, Math.min(e.h, p[1]))];
   drawEditor();
   drawLoupe(e.quad[state.drag]);
 }
@@ -341,83 +521,22 @@ function drawLoupe(pt) {
   g.strokeStyle = '#4c8dff'; g.lineWidth = 1.5;
   g.beginPath(); g.moveTo(size / 2, 0); g.lineTo(size / 2, size); g.stroke();
   g.beginPath(); g.moveTo(0, size / 2); g.lineTo(size, size / 2); g.stroke();
-  // La lupa salta de lado para no quedar debajo del dedo.
-  l.style.left = pt[0] * editLayout().s > $('.edit-wrap').clientWidth / 2 ? '10px' : 'auto';
-  l.style.right = l.style.left === '10px' ? 'auto' : '10px';
+  const left = pt[0] * editLayout().s > $('.edit-wrap').clientWidth / 2;
+  l.style.left = left ? '10px' : 'auto';
+  l.style.right = left ? 'auto' : '10px';
 }
-
-/* ===================== procesamiento y guardado ===================== */
-function rotQuad(quad, w, h, times) {
-  let q = quad.map(p => p.slice()), W = w, H = h;
-  for (let t = 0; t < times; t++) {
-    q = q.map(([x, y]) => [H - y, x]);
-    [W, H] = [H, W];
-  }
-  // reordenar para que siga siendo [sup-izq, sup-der, inf-der, inf-izq]
-  const cx = q.reduce((s, p) => s + p[0], 0) / 4;
-  const cy = q.reduce((s, p) => s + p[1], 0) / 4;
-  const byAngle = q.slice().sort((a, b) =>
-    Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
-  return { quad: byAngle, w: W, h: H };
-}
-
-async function renderGray(gray) {
-  const c = document.createElement('canvas');
-  c.width = gray.w; c.height = gray.h;
-  const g = c.getContext('2d');
-  const id = new ImageData(grayToRGBA(gray), gray.w, gray.h);
-  g.putImageData(id, 0, 0);
-  return await new Promise(r => c.toBlob(r, 'image/png'));
-}
-
-async function addPageFromBlob(blob, quad, mode, k, rotation, id) {
-  const bitmap = await createImageBitmap(blob);
-  let { full: gray } = bitmapToGray(bitmap, MAX_WORK);
-  const sx = gray.w / bitmap.width;
-  let q = quad ? quad.map(([x, y]) => [x * sx, y * sx]) : detectQuad(gray);
-
-  if (rotation) {
-    const canvas = document.createElement('canvas');
-    const swap = rotation % 180 !== 0;
-    canvas.width = swap ? gray.h : gray.w;
-    canvas.height = swap ? gray.w : gray.h;
-    const g = canvas.getContext('2d', { willReadFrequently: true });
-    g.translate(canvas.width / 2, canvas.height / 2);
-    g.rotate(rotation * Math.PI / 180);
-    const tmp = document.createElement('canvas');
-    tmp.width = gray.w; tmp.height = gray.h;
-    tmp.getContext('2d').putImageData(new ImageData(grayToRGBA(gray), gray.w, gray.h), 0, 0);
-    g.drawImage(tmp, -gray.w / 2, -gray.h / 2);
-    const idd = g.getImageData(0, 0, canvas.width, canvas.height);
-    if (q) q = rotQuad(q, gray.w, gray.h, ((rotation / 90) % 4 + 4) % 4).quad;
-    gray = rgbaToGray(idd.data, canvas.width, canvas.height);
-  }
-
-  const out = processPage(gray, q, { mode, k });
-  const procBlob = await renderGray(out);
-  const rec = {
-    id: id || (Date.now() + '-' + Math.random().toString(36).slice(2, 7)),
-    order: id ? (state.pages.find(p => p.id === id)?.order ?? state.pages.length) : state.pages.length,
-    origBlob: blob, procBlob, quad, mode, k, rotation,
-    w: out.w, h: out.h, at: Date.now(),
-  };
-  await dbPut(rec);
-  bitmap.close && bitmap.close();
-  return rec;
-}
-
 async function savePage() {
-  const e = state.edit;
   busy(true, 'Procesando página…');
   await nextFrame();
   try {
-    await addPageFromBlob(e.blob, e.quad, e.mode, e.k, e.rotation, e.editingId);
+    const rec = await reprocess(state.edit);
     await refreshPages();
     busy(false);
     state.edit = null;
-    go('capture');
-    startCam();
-    toast('Página guardada');
+    go('pages');
+    const q = rec.quality || {};
+    if (q.level === 'bad') toast('⚠ ' + q.msg, 6000);
+    else toast(`Listo · ${rec.w}×${rec.h} (~${q.dpi || '?'} ppp)`);
   } catch (err) {
     busy(false);
     toast('No se pudo procesar: ' + (err && err.message ? err.message : err), 4000);
@@ -427,13 +546,14 @@ async function savePage() {
 /* ===================== lista de páginas ===================== */
 async function refreshPages() {
   state.pages = await dbAll();
+  // renumerar para que el orden quede entero y estable
+  state.pages.forEach((p, i) => { if (p.order !== i) { p.order = i; dbPut(p); } });
   const n = state.pages.length;
   $('#count').textContent = n ? `(${n})` : '';
   $('#navCount').hidden = !n;
   $('#navCount').textContent = n;
   $('#empty').hidden = n > 0;
   $('#exportBox').hidden = n === 0;
-
   const ul = $('#pageList');
   ul.innerHTML = '';
   state.pages.forEach((p, i) => {
@@ -444,15 +564,17 @@ async function refreshPages() {
     img.onload = () => URL.revokeObjectURL(img.src);
     const meta = document.createElement('div');
     meta.className = 'page-meta';
-    const modeTxt = { bw: 'Blanco y negro', gray: 'Gris', photo: 'Foto' }[p.mode] || p.mode;
-    meta.innerHTML = `<div class="nm">Página ${i + 1}</div>
-      <div class="sub">${p.w}×${p.h} · ${modeTxt}</div>`;
+    const q = p.quality || {};
+    const flag = q.level === 'bad' ? ' · <b style="color:#ff9b9b">revisar</b>'
+               : q.level === 'warn' ? ' · <b style="color:#ffd79a">justa</b>' : '';
+    meta.innerHTML = `<div class="nm">Página ${i + 1}${p.side ? ' (' + p.side + ')' : ''}</div>
+      <div class="sub">${p.w}×${p.h}${q.dpi ? ` · ~${q.dpi} ppp` : ''}${flag}</div>`;
     const acts = document.createElement('div');
     acts.className = 'page-acts';
     acts.append(
       iconBtn('↑', 'Subir', () => reorder(i, -1), i === 0),
       iconBtn('↓', 'Bajar', () => reorder(i, +1), i === n - 1),
-      iconBtn('✎', 'Reencuadrar', () => openEditor(p.origBlob, p)),
+      iconBtn('✎', 'Reencuadrar', () => openEditor(p)),
       iconBtn('🗑', 'Borrar', async () => {
         if (!confirm(`¿Borrar la página ${i + 1}?`)) return;
         await dbDel(p.id); await refreshPages();
@@ -465,8 +587,7 @@ async function refreshPages() {
 function iconBtn(txt, title, fn, disabled, danger) {
   const b = document.createElement('button');
   b.className = 'icon-btn' + (danger ? ' danger' : '');
-  b.textContent = txt; b.title = title; b.disabled = !!disabled;
-  b.onclick = fn;
+  b.textContent = txt; b.title = title; b.disabled = !!disabled; b.onclick = fn;
   return b;
 }
 async function reorder(i, dir) {
@@ -500,8 +621,16 @@ function safeName() {
   const v = ($('#docName').value || 'escaneo').trim().replace(/[^\w\-. áéíóúñÁÉÍÓÚÑ]/g, '');
   return v || 'escaneo';
 }
+function badPagesOk() {
+  const bad = state.pages.map((p, i) => ({ n: i + 1, lvl: (p.quality || {}).level }))
+                         .filter(p => p.lvl === 'bad');
+  if (!bad.length) return true;
+  return confirm(
+    `Hay ${bad.length} página(s) con problemas de nitidez o resolución: ${bad.map(b => b.n).join(', ')}.\n\n` +
+    `El OCR va a fallar en esas páginas. ¿Exportar igual?`);
+}
 async function exportPDF() {
-  if (!state.pages.length) return;
+  if (!state.pages.length || !badPagesOk()) return;
   busy(true, 'Armando el PDF…');
   await nextFrame();
   try {
@@ -511,15 +640,13 @@ async function exportPDF() {
       await nextFrame();
       imgs.push(await blobToGray(state.pages[i].procBlob));
     }
-    const pdf = await buildPDF(imgs, { dpi: 300, title: safeName() });
-    download(pdf, safeName() + '.pdf');
+    download(await buildPDF(imgs, { dpi: 300, title: safeName() }), safeName() + '.pdf');
     toast('PDF listo');
-  } catch (e) {
-    toast('Falló la exportación: ' + (e && e.message ? e.message : e), 4000);
-  } finally { busy(false); }
+  } catch (e) { toast('Falló la exportación: ' + (e && e.message ? e.message : e), 4000); }
+  finally { busy(false); }
 }
 async function exportZIP() {
-  if (!state.pages.length) return;
+  if (!state.pages.length || !badPagesOk()) return;
   busy(true, 'Armando el .zip…');
   await nextFrame();
   try {
@@ -530,18 +657,34 @@ async function exportZIP() {
     }
     download(buildZIP(files), safeName() + '.zip');
     toast('Archivo .zip listo');
-  } catch (e) {
-    toast('Falló la exportación: ' + (e && e.message ? e.message : e), 4000);
-  } finally { busy(false); }
+  } catch (e) { toast('Falló la exportación: ' + (e && e.message ? e.message : e), 4000); }
+  finally { busy(false); }
 }
 
 /* ===================== eventos ===================== */
 $('#btnStart').onclick = startCam;
-$('#btnShot').onclick = shoot;
+$('#btnShot').onclick = () => captureNow();
 $('#btnTorch').onclick = toggleTorch;
 $('#btnImport').onclick = () => $('#filePick').click();
 $('#filePick').onchange = (e) => { importFiles(e.target.files); e.target.value = ''; };
 $('#tipsX').onclick = () => { $('#tips').hidden = true; };
+
+document.querySelectorAll('.chip[data-shot]').forEach(ch => {
+  ch.onclick = () => {
+    document.querySelectorAll('.chip[data-shot]').forEach(o => o.classList.remove('active'));
+    ch.classList.add('active');
+    state.shotMode = ch.dataset.shot;
+    showCaptureRes();
+    toast(state.shotMode === 'spread'
+      ? 'Modo libro: fotografiá las dos páginas juntas y las separo'
+      : 'Modo de una página por foto');
+  };
+});
+$('#btnAuto2').onclick = () => {
+  state.auto = !state.auto;
+  $('#btnAuto2').classList.toggle('active', state.auto);
+  toast(state.auto ? 'Disparo automático activado' : 'Disparo manual');
+};
 
 const ec = $('#editCanvas');
 ec.addEventListener('pointerdown', onDown);
@@ -554,17 +697,14 @@ $('#btnAuto').onclick = () => {
   if (q) { state.edit.quad = q; drawEditor(); toast('Bordes detectados'); }
   else toast('No encontré los bordes: ajustá las esquinas a mano');
 };
-$('#btnFull').onclick = () => {
-  state.edit.quad = fullQuad(state.edit.w, state.edit.h);
-  drawEditor();
-};
+$('#btnFull').onclick = () => { state.edit.quad = fullQuad(state.edit.w, state.edit.h); drawEditor(); };
 $('#btnRot').onclick = () => {
   state.edit.rotation = (state.edit.rotation + 90) % 360;
   toast('Se girará 90° al guardar');
 };
-document.querySelectorAll('.chip').forEach(ch => {
+document.querySelectorAll('.chip[data-mode]').forEach(ch => {
   ch.onclick = () => {
-    document.querySelectorAll('.chip').forEach(o => o.classList.remove('active'));
+    document.querySelectorAll('.chip[data-mode]').forEach(o => o.classList.remove('active'));
     ch.classList.add('active');
     state.edit.mode = ch.dataset.mode;
   };
@@ -574,13 +714,12 @@ $('#kSlider').oninput = (e) => {
   $('#kOut').textContent = state.edit.k.toFixed(2);
 };
 $('#btnSavePage').onclick = savePage;
-$('#btnCancelEdit').onclick = () => { state.edit = null; go('capture'); startCam(); };
+$('#btnCancelEdit').onclick = () => { state.edit = null; go('pages'); };
 
 $('#btnPDF').onclick = exportPDF;
 $('#btnZIP').onclick = exportZIP;
 $('#btnClear').onclick = async () => {
-  if (!state.pages.length) return;
-  if (!confirm('¿Borrar todas las páginas escaneadas?')) return;
+  if (!state.pages.length || !confirm('¿Borrar todas las páginas escaneadas?')) return;
   await dbClear(); await refreshPages(); toast('Listo, no quedan páginas');
 };
 document.querySelectorAll('[data-go]').forEach(b => {
@@ -595,5 +734,16 @@ addEventListener('resize', () => { if (state.view === 'edit') drawEditor(); });
 /* ===================== arranque ===================== */
 refreshPages();
 if ('serviceWorker' in navigator) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  addEventListener('load', async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('sw.js');
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloaded) return;
+        reloaded = true;
+        location.reload();
+      });
+      reg.update().catch(() => {});
+    } catch { /* sin service worker la app igual funciona en línea */ }
+  });
 }
