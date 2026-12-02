@@ -595,5 +595,18 @@ addEventListener('resize', () => { if (state.view === 'edit') drawEditor(); });
 /* ===================== arranque ===================== */
 refreshPages();
 if ('serviceWorker' in navigator) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  addEventListener('load', async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('sw.js');
+      // Cuando entra una versión nueva, la página se recarga una sola vez
+      // para no quedarse mostrando la anterior.
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloaded) return;
+        reloaded = true;
+        location.reload();
+      });
+      reg.update().catch(() => {});
+    } catch { /* sin service worker la app igual funciona, solo que en línea */ }
+  });
 }
