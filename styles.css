@@ -1,0 +1,138 @@
+:root{
+  --bg:#14161a; --panel:#1c1f26; --line:#2b3039; --txt:#e9ecf1; --dim:#9aa3b2;
+  --accent:#4c8dff; --ok:#39c07c; --warn:#e0a33a; --danger:#e05a5a;
+  --safe-b: env(safe-area-inset-bottom, 0px);
+}
+*{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{
+  margin:0; background:var(--bg); color:var(--txt); overflow:hidden;
+  font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  overscroll-behavior:none;
+}
+.view{display:none; position:absolute; inset:0 0 calc(56px + var(--safe-b)) 0; flex-direction:column}
+.view.active{display:flex}
+/* en el editor se oculta la navegación, así que la vista ocupa todo el alto */
+body.editing .view{inset:0}
+
+/* ---------- botones ---------- */
+.btn{
+  border:1px solid var(--line); background:var(--panel); color:var(--txt);
+  padding:11px 16px; border-radius:11px; font-size:15px; font-weight:500; cursor:pointer;
+}
+.btn.primary{background:var(--accent); border-color:var(--accent); color:#fff}
+.btn.ghost{background:transparent}
+.btn.small{padding:8px 12px; font-size:13.5px}
+.btn:disabled{opacity:.4}
+.btn:active{transform:scale(.97)}
+
+.chip{
+  border:1px solid var(--line); background:transparent; color:var(--dim);
+  padding:8px 14px; border-radius:999px; font-size:13.5px; cursor:pointer; flex:1;
+}
+.chip.active{background:var(--accent); border-color:var(--accent); color:#fff}
+
+/* ---------- cámara ---------- */
+.cam-wrap{position:relative; flex:1; background:#000; overflow:hidden}
+#video{width:100%; height:100%; object-fit:cover; display:block}
+.guide{position:absolute; inset:0; width:100%; height:100%; pointer-events:none}
+
+.cam-msg{
+  position:absolute; inset:0; display:flex; flex-direction:column; gap:14px;
+  align-items:center; justify-content:center; text-align:center; padding:24px;
+  background:#000c;
+}
+.cam-msg p{margin:0; max-width:30ch}
+.hint{color:var(--dim); font-size:13px}
+
+.tips{
+  position:absolute; left:10px; right:10px; top:10px; padding:10px 34px 10px 12px;
+  background:#000a; border:1px solid var(--line); border-radius:12px;
+  font-size:12.5px; line-height:1.4; color:#dfe4ec;
+}
+.tips b{color:#fff}
+.tips-x{
+  position:absolute; top:4px; right:6px; background:none; border:none;
+  color:var(--dim); font-size:22px; line-height:1; padding:4px 8px; cursor:pointer;
+}
+.level{
+  position:absolute; bottom:10px; left:50%; transform:translateX(-50%);
+  display:flex; align-items:center; gap:8px; padding:6px 12px;
+  background:#000a; border-radius:999px; font-size:12.5px; font-variant-numeric:tabular-nums;
+}
+.level-dot{width:9px; height:9px; border-radius:50%; background:var(--warn)}
+.level-dot.ok{background:var(--ok)}
+
+.bar{
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  padding:12px 16px calc(12px + var(--safe-b)); background:var(--panel);
+  border-top:1px solid var(--line);
+}
+.shutter{
+  width:66px; height:66px; border-radius:50%; border:4px solid #fff;
+  background:#fff3; cursor:pointer; flex:0 0 auto;
+}
+.shutter:disabled{opacity:.35}
+.shutter:active{transform:scale(.93)}
+
+/* ---------- edición ---------- */
+.edit-wrap{position:relative; flex:1; background:#0b0d10; overflow:hidden;
+  display:flex; align-items:center; justify-content:center; touch-action:none}
+#editCanvas{max-width:100%; max-height:100%; touch-action:none; display:block}
+.loupe{
+  position:absolute; top:10px; right:10px; width:128px; height:128px;
+  border-radius:50%; border:2px solid #fff9; background:#000; pointer-events:none;
+  box-shadow:0 4px 18px #000a;
+}
+.edit-tools{background:var(--panel); border-top:1px solid var(--line); padding:10px 12px;
+  display:flex; flex-direction:column; gap:9px}
+.row{display:flex; gap:8px; align-items:center}
+.modes{gap:6px}
+.slider-row{font-size:13px; color:var(--dim)}
+.slider-row label{flex:0 0 auto}
+.slider-row input{flex:1; accent-color:var(--accent)}
+.slider-row output{min-width:3.2em; text-align:right; font-variant-numeric:tabular-nums}
+
+/* ---------- páginas ---------- */
+.head{display:flex; align-items:center; justify-content:space-between; padding:14px 16px 6px}
+.head h1{margin:0; font-size:19px}
+.count{color:var(--dim); font-weight:400; font-size:15px}
+.empty{padding:48px 24px; text-align:center; color:var(--dim); display:flex;
+  flex-direction:column; gap:16px; align-items:center}
+.pages{list-style:none; margin:0; padding:0 12px 12px; overflow:auto; flex:1}
+.page-item{display:flex; gap:10px; align-items:center; padding:8px;
+  border:1px solid var(--line); border-radius:12px; margin-bottom:8px; background:var(--panel)}
+.page-item img{width:52px; height:70px; object-fit:cover; border-radius:6px; background:#fff}
+.page-meta{flex:1; min-width:0}
+.page-meta .nm{font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.page-meta .sub{font-size:12px; color:var(--dim)}
+.page-acts{display:flex; gap:4px}
+.icon-btn{background:transparent; border:1px solid var(--line); color:var(--txt);
+  width:34px; height:34px; border-radius:9px; font-size:15px; cursor:pointer; padding:0}
+.icon-btn.danger{color:var(--danger)}
+
+.export{border-top:1px solid var(--line); padding:12px 16px calc(12px + var(--safe-b));
+  background:var(--panel); display:flex; flex-direction:column; gap:10px}
+.field{display:flex; flex-direction:column; gap:5px; font-size:13px; color:var(--dim)}
+.field input{background:var(--bg); border:1px solid var(--line); color:var(--txt);
+  padding:10px 12px; border-radius:10px; font-size:15px}
+.export .row .btn{flex:1}
+
+/* ---------- nav ---------- */
+.nav{position:absolute; bottom:0; left:0; right:0; height:calc(56px + var(--safe-b));
+  padding-bottom:var(--safe-b); display:flex; background:var(--panel);
+  border-top:1px solid var(--line)}
+.nav button{flex:1; background:none; border:none; color:var(--dim); font-size:13.5px;
+  cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px}
+.nav button.active{color:var(--accent); font-weight:600}
+.badge{background:var(--accent); color:#fff; border-radius:999px; padding:1px 7px; font-size:11px}
+
+/* ---------- overlays ---------- */
+.busy{position:fixed; inset:0; background:#000b; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:14px; z-index:50}
+.spinner{width:38px; height:38px; border:3px solid #ffffff28; border-top-color:var(--accent);
+  border-radius:50%; animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.toast{position:fixed; left:50%; bottom:calc(74px + var(--safe-b)); transform:translateX(-50%);
+  background:#000d; border:1px solid var(--line); padding:10px 16px; border-radius:11px;
+  font-size:13.5px; z-index:60; max-width:88vw; text-align:center}

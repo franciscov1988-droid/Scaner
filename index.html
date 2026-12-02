@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#14161a">
+<title>Escáner de Libros</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- ===================== CAPTURA ===================== -->
+<section id="view-capture" class="view active">
+  <div class="cam-wrap">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="guide" class="guide"></canvas>
+
+    <div id="camMsg" class="cam-msg">
+      <p>Tocá <b>Activar cámara</b> para empezar.</p>
+      <button id="btnStart" class="btn primary">Activar cámara</button>
+      <p class="hint" id="camErr" hidden></p>
+      <p class="hint">También podés usar <b>Importar</b> si ya tenés las fotos.</p>
+    </div>
+
+    <div class="level" id="level" hidden>
+      <span class="level-dot" id="levelDot"></span>
+      <span class="level-txt" id="levelTxt">—</span>
+    </div>
+
+    <div class="tips" id="tips">
+      <b>Para que el OCR salga limpio:</b>
+      una página por foto · aplaná la hoja · celular paralelo a la página · luz pareja, sin sombra de tu mano
+      <button class="tips-x" id="tipsX" aria-label="Ocultar consejos">×</button>
+    </div>
+  </div>
+
+  <div class="bar">
+    <button id="btnImport" class="btn ghost">Importar</button>
+    <button id="btnShot" class="shutter" aria-label="Tomar foto" disabled></button>
+    <button id="btnTorch" class="btn ghost" hidden>Luz</button>
+  </div>
+  <input type="file" id="filePick" accept="image/*" multiple hidden>
+</section>
+
+<!-- ===================== AJUSTE ===================== -->
+<section id="view-edit" class="view">
+  <div class="edit-wrap">
+    <canvas id="editCanvas"></canvas>
+    <canvas id="loupe" class="loupe" hidden></canvas>
+  </div>
+
+  <div class="edit-tools">
+    <div class="row">
+      <button id="btnAuto" class="btn ghost small">Detectar bordes</button>
+      <button id="btnFull" class="btn ghost small">Página completa</button>
+      <button id="btnRot" class="btn ghost small">Girar 90°</button>
+    </div>
+    <div class="row modes" role="group" aria-label="Modo de salida">
+      <button class="chip active" data-mode="bw">Blanco y negro</button>
+      <button class="chip" data-mode="gray">Gris</button>
+      <button class="chip" data-mode="photo">Foto</button>
+    </div>
+    <div class="row slider-row">
+      <label for="kSlider">Contraste del texto</label>
+      <input type="range" id="kSlider" min="10" max="45" value="25">
+      <output id="kOut">0.25</output>
+    </div>
+  </div>
+
+  <div class="bar">
+    <button id="btnCancelEdit" class="btn ghost">Descartar</button>
+    <button id="btnSavePage" class="btn primary">Guardar página</button>
+  </div>
+</section>
+
+<!-- ===================== PÁGINAS ===================== -->
+<section id="view-pages" class="view">
+  <header class="head">
+    <h1>Páginas <span id="count" class="count">0</span></h1>
+    <button id="btnClear" class="btn ghost small">Vaciar</button>
+  </header>
+
+  <div id="empty" class="empty">
+    <p>Todavía no hay páginas.</p>
+    <button class="btn primary" data-go="capture">Escanear la primera</button>
+  </div>
+
+  <ul id="pageList" class="pages"></ul>
+
+  <div class="export" id="exportBox" hidden>
+    <label class="field">
+      <span>Nombre del archivo</span>
+      <input type="text" id="docName" value="capitulo" autocomplete="off">
+    </label>
+    <div class="row">
+      <button id="btnPDF" class="btn primary">Exportar PDF</button>
+      <button id="btnZIP" class="btn ghost">Exportar PNG (.zip)</button>
+    </div>
+    <p class="hint">El PDF sale a 300 ppp, sin pérdida. Es el que conviene mandar a OCR.</p>
+  </div>
+</section>
+
+<!-- ===================== NAV + OVERLAY ===================== -->
+<nav class="nav">
+  <button data-go="capture" class="active">Escanear</button>
+  <button data-go="pages">Páginas <span id="navCount" class="badge" hidden>0</span></button>
+</nav>
+
+<div id="busy" class="busy" hidden>
+  <div class="spinner"></div>
+  <p id="busyTxt">Procesando…</p>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
