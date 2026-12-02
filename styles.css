@@ -4,9 +4,6 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
 }
 *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
-/* El atributo hidden tiene que ganarle al display de las clases de abajo
-   (.busy, .empty, .export, .level, .cam-msg, .nav), si no quedan siempre visibles. */
-[hidden]{display:none !important}
 html,body{height:100%}
 body{
   margin:0; background:var(--bg); color:var(--txt); overflow:hidden;
@@ -65,19 +62,6 @@ body.editing .view{inset:0}
 }
 .level-dot{width:9px; height:9px; border-radius:50%; background:var(--warn)}
 .level-dot.ok{background:var(--ok)}
-
-.capres{
-  position:absolute; top:10px; right:10px; padding:5px 10px;
-  background:#000a; border-radius:999px; font-size:11.5px; color:#cfd6e2;
-  font-variant-numeric:tabular-nums; pointer-events:none;
-}
-.capres:empty{display:none}
-.capres.low{color:#ffd79a; background:#4a2f00cc}
-
-.quality{border-radius:11px; padding:9px 12px; font-size:13px; line-height:1.4}
-.quality.ok{background:#17311f; color:#b9e8cc}
-.quality.warn{background:#3a2e12; color:#ffdfa8}
-.quality.bad{background:#3d1b1b; color:#ffc0c0}
 
 .bar{
   display:flex; align-items:center; justify-content:space-between; gap:12px;
